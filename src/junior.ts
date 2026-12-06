@@ -17,10 +17,10 @@ import { Type } from "typebox";
 type Outcome = { success: boolean; message: string };
 
 const SYSTEM_PROMPT = `You are an extremely fast coding agent. Working directory: ${process.cwd()}
-Do the task in as few turns as possible: batch independent tool calls in parallel, never read a file you already have.
-bash and python3 are available. For mechanical changes across many files, prefer a script.
+Do the task in as few turns as possible: batch independent tool calls in parallel, never read a file you already have. bash and python3 are available.
 A reply without tool calls means the task is fully done: make it a one-line summary.
-If you can't do the task (unclear, impossible, too hard), you must call give_up instead.`;
+If you can't do the task (unclear, impossible, too hard), you must call give_up instead.
+Make zero mistakes.`;
 
 async function main() {
   const { values, positionals } = parseArgs({
@@ -103,6 +103,10 @@ async function run(session: Session, prompt: string, checks: string[], stopped: 
 function buildPrompt(task: string, checks: string[]): string {
   const parts = [task];
 
+  // Listing the files up front saves the round trip the model would spend looking around.
+  const files = fileList();
+  if (files !== null) parts.push(`Files in the working directory:\n${files}`);
+
   if (checks.length > 0) {
     const commands = checks.map((check) => `$ ${check}`).join("\n");
     parts.push(
@@ -117,6 +121,19 @@ function buildPrompt(task: string, checks: string[]): string {
   }
 
   return parts.join("\n\n");
+}
+
+const MAX_LISTED_FILES = 300;
+
+/** The files git knows about (tracked, plus untracked but not ignored), or null outside a git repo. */
+function fileList(): string | null {
+  const result = spawnSync("git", ["ls-files", "--cached", "--others", "--exclude-standard"], { encoding: "utf8" });
+  if (result.status !== 0) return null;
+  const files = result.stdout.split("\n").filter((file) => file !== "");
+  if (files.length === 0) return null;
+  const listed = files.slice(0, MAX_LISTED_FILES).join("\n");
+  const omitted = files.length - MAX_LISTED_FILES;
+  return omitted > 0 ? `${listed}\n... and ${omitted} more (use find)` : listed;
 }
 
 /** Words in the task that are paths to existing files. */
@@ -153,7 +170,7 @@ async function startSession(onGiveUp: (reason: string) => void) {
     thinkingLevel: "low",
     modelRuntime,
     resourceLoader: emptyResourceLoader(),
-    tools: ["read", "edit", "write", "bash", "give_up"],
+    tools: ["read", "edit", "write", "bash", "grep", "find", "give_up"],
     customTools: [giveUpTool(onGiveUp)],
     sessionManager: SessionManager.inMemory(process.cwd()),
     settingsManager: SettingsManager.inMemory({

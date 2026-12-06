@@ -1,3 +1,18 @@
 #!/usr/bin/env bash
-# usage: junior [-c "check command"]... "task"
-exec node "$(dirname "$(realpath "$0")")/../src/junior.ts" "$@"
+# usage: junior [-p PATCH] [-c "check command"]... [-r max-round-trips] [-v] "task"
+#
+# Runs inside box. -p is passed to box: the run's writes are saved as a patch instead of discarded.
+set -euo pipefail
+scripts=$(dirname "$(realpath "$0")")
+
+box_args=()
+args=()
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -p) box_args+=(-p "$2"); shift 2 ;;
+    -p*) box_args+=(-p "${1#-p}"); shift ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+
+exec "$scripts/box" "${box_args[@]}" -- node "$scripts/../src/junior.ts" "${args[@]}"

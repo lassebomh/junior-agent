@@ -19,50 +19,84 @@ type Outcome = { success: boolean; message: string };
 const SYSTEM_PROMPT = `You are an extremely fast coding agent. Working directory: ${process.cwd()}
 Do the task in as few turns as possible: batch independent tool calls in parallel, never read a file you already have.
 bash and python3 are available. For mechanical changes across many files, prefer a script.
-When done, or if the task is unclear or too hard, call exit.`;
+A reply without tool calls means the task is fully done: make it a one-line summary.
+If you can't do the task (unclear, impossible, too hard), you must call give_up instead.`;
 
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: { check: { type: "string", short: "c", multiple: true, default: [] } },
+    options: {
+      check: { type: "string", short: "c", multiple: true, default: [] },
+      "max-round-trips": { type: "string", short: "r" },
+      verbose: { type: "boolean", short: "v", default: false },
+    },
   });
+  verbose = values.verbose;
   const task = positionals.join(" ");
   const checks = values.check;
-  if (task === "") {
-    console.error('usage: junior [-c "check command"]... "task"');
+  const maxRoundTrips = values["max-round-trips"] === undefined ? 20 : Number(values["max-round-trips"]);
+  if (task === "" || !(maxRoundTrips >= 1)) {
+    console.error(USAGE);
     process.exit(2);
   }
 
-  // The exit tool stores the model's final verdict here.
-  let outcome: Outcome | null = null;
-  function onExit(result: Outcome) {
-    outcome = result;
+  // Why the run was cut short: the give_up tool's reason, or the round trip limit.
+  let stopped: string | null = null;
+  function onGiveUp(reason: string) {
+    stopped = reason;
   }
 
-  const session = await startSession(checks, onExit);
-  const startTime = performance.now();
-  try {
-    await session.prompt(buildPrompt(task, checks));
-
-    // Cheap models sometimes stop without calling exit. Nudge them, at most twice.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (outcome !== null) break;
-      await session.prompt("You stopped without calling exit. If the task is done, call exit now.");
+  const session = await startSession(onGiveUp);
+  let roundTrips = 0;
+  session.subscribe((event) => {
+    if (event.type === "turn_start" && ++roundTrips > maxRoundTrips) {
+      stopped = `junior: round trip limit (${maxRoundTrips}) reached`;
+      void session.abort();
     }
+  });
+
+  let outcome: Outcome;
+  try {
+    outcome = await run(session, buildPrompt(task, checks), checks, () => stopped);
   } finally {
     session.dispose();
   }
 
   const seconds = (performance.now() - startTime) / 1000;
   log(`(${seconds.toFixed(1)}s)`);
+  // Failures go to stderr so they show even when only stdout is captured.
+  if (outcome.success) console.log(outcome.message);
+  else console.error(outcome.message);
+  process.exit(outcome.success ? 0 : 1);
+}
 
-  const final = outcome as Outcome | null;
-  if (final === null) {
-    console.log("junior: stopped without calling exit");
-    process.exit(1);
+const USAGE = 'usage: junior [-p PATCH] [-c "check command"]... [-r max-round-trips] [-v] "task"';
+
+const MAX_FINISH_ATTEMPTS = 5;
+
+/**
+ * Prompts until the model finishes, gives up or hits the round trip limit. A reply without tool calls is a finish attempt:
+ * it's accepted once the checks pass, otherwise the failing output goes back to the model.
+ */
+async function run(session: Session, prompt: string, checks: string[], stopped: () => string | null): Promise<Outcome> {
+  for (let attempt = 1; ; attempt++) {
+    await session.prompt(prompt);
+
+    const reason = stopped();
+    if (reason !== null) return { success: false, message: reason };
+
+    const last = session.messages.at(-1);
+    if (last?.role !== "assistant" || last.stopReason !== "stop") {
+      const why = last?.role === "assistant" ? (last.errorMessage ?? last.stopReason) : "no reply";
+      return { success: false, message: `junior: model stopped (${why})` };
+    }
+
+    const failure = runChecks(checks);
+    const summary = session.getLastAssistantText()?.trim() || "done";
+    if (failure === null) return { success: true, message: summary };
+    if (attempt === MAX_FINISH_ATTEMPTS) return { success: false, message: `junior: checks still failing. ${failure}` };
+    prompt = `Not done. ${failure}`;
   }
-  console.log(final.message);
-  process.exit(final.success ? 0 : 1);
 }
 
 /** The first message: the task, the checks it must pass, and the contents of any files it mentions. */
@@ -72,7 +106,7 @@ function buildPrompt(task: string, checks: string[]): string {
   if (checks.length > 0) {
     const commands = checks.map((check) => `$ ${check}`).join("\n");
     parts.push(
-      `exit(success) runs these checks and only accepts once they pass. Don't run them yourself:\n${commands}`,
+      `When you reply without tool calls, these checks are run and must pass. Don't run them yourself:\n${commands}`,
     );
   }
 
@@ -98,7 +132,9 @@ function mentionedFiles(task: string): string[] {
   return files;
 }
 
-async function startSession(checks: string[], onExit: (outcome: Outcome) => void) {
+type Session = Awaited<ReturnType<typeof startSession>>;
+
+async function startSession(onGiveUp: (reason: string) => void) {
   const modelRuntime = await ModelRuntime.create();
   const model = modelRuntime.getModel("openrouter", "openai/gpt-oss-120b");
   if (!model) {
@@ -117,8 +153,8 @@ async function startSession(checks: string[], onExit: (outcome: Outcome) => void
     thinkingLevel: "low",
     modelRuntime,
     resourceLoader: emptyResourceLoader(),
-    tools: ["read", "edit", "write", "bash", "exit"],
-    customTools: [exitTool(checks, onExit)],
+    tools: ["read", "edit", "write", "bash", "give_up"],
+    customTools: [giveUpTool(onGiveUp)],
     sessionManager: SessionManager.inMemory(process.cwd()),
     settingsManager: SettingsManager.inMemory({
       compaction: { enabled: false },
@@ -130,28 +166,15 @@ async function startSession(checks: string[], onExit: (outcome: Outcome) => void
   return session;
 }
 
-/**
- * The tool the model calls to finish. A successful exit is only accepted once every check passes;
- * otherwise the model gets the failing output back and keeps working.
- */
-function exitTool(checks: string[], onExit: (outcome: Outcome) => void): ToolDefinition {
-  let description = "End the task. success=true only if the task is fully done.";
-  if (checks.length > 0) description += " The checks are then run and must pass.";
-  description += " success=false to give up, with the reason in message.";
-
+/** The tool the model calls to abandon the task. Finishing is a reply without tool calls. */
+function giveUpTool(onGiveUp: (reason: string) => void): ToolDefinition {
   return {
-    name: "exit",
-    label: "Exit",
-    description,
-    parameters: Type.Object({ success: Type.Boolean(), message: Type.String() }),
-    async execute(_toolCallId, params: Outcome) {
-      if (params.success) {
-        const failure = runChecks(checks);
-        if (failure !== null) {
-          return { content: [{ type: "text", text: `Not done. ${failure}` }], details: {}, isError: true };
-        }
-      }
-      onExit(params);
+    name: "give_up",
+    label: "Give up",
+    description: "Abandon the task because it is unclear or too hard. Explain why in reason.",
+    parameters: Type.Object({ reason: Type.String() }),
+    async execute(_toolCallId, params: { reason: string }) {
+      onGiveUp(params.reason);
       return { content: [{ type: "text", text: "ok" }], details: {}, terminate: true };
     },
   };
@@ -205,11 +228,26 @@ function emptyResourceLoader(): ResourceLoader {
   };
 }
 
+// Set from -v: stream the model's text and log round trips, tool calls and checks to stderr.
+let verbose = false;
 // True while streamed model text hasn't ended with a newline yet.
 let midLine = false;
+// Each turn is one round trip to the model.
+let turn = 0;
+const startTime = performance.now();
 
-/** Streams the model's text and logs each tool call to stderr. */
+/** Streams the model's text and logs each round trip and tool call to stderr, when verbose. */
 function printEvent(event: AgentSessionEvent) {
+  if (!verbose) return;
+  if (event.type === "turn_start") {
+    if (midLine) process.stderr.write("\n");
+    midLine = false;
+    turn++;
+    const seconds = (performance.now() - startTime) / 1000;
+    log(`── round trip ${turn} (${seconds.toFixed(1)}s) ──`);
+    return;
+  }
+
   if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
     const text = event.assistantMessageEvent.delta;
     process.stderr.write(text);
@@ -238,8 +276,9 @@ function oneLine(text: string, maxLength: number): string {
   return text.replace(/\s+/g, " ").slice(0, maxLength);
 }
 
-/** Writes a dimmed line to stderr. */
+/** Writes a dimmed line to stderr, when verbose. */
 function log(line: string) {
+  if (!verbose) return;
   process.stderr.write(`\x1b[2m${line}\x1b[0m\n`);
 }
 

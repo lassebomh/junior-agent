@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# usage: junior [-c "check command"]... "task"
+exec node "$(dirname "$(realpath "$0")")/../src/junior.ts" "$@"

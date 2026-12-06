@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# usage: box [-p PATCH] [--] COMMAND [ARGS...]
+#
+# Runs COMMAND in the current directory, with the whole system read-only
+# (except $HOME, where writes are allowed but discarded).
+# The command may write to the current directory, but its writes go to a throwaway copy.
+# With -p, those writes are saved as a patch (apply with `git apply PATCH`).
+# For shell syntax (pipes, &&, redirects inside the sandbox), use: box -- sh -c '...'
+set -euo pipefail
+
+usage() { echo "usage: box [-p PATCH] [--] COMMAND [ARGS...]" >&2; exit 2; }
+
+patch=
+while getopts p: opt; do
+  case $opt in
+    p) patch=$(realpath -m -- "$OPTARG") ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND - 1))
+[[ $# -ge 1 ]] || usage
+dir=$PWD
+
+sandbox=(bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --die-with-parent)
+# Tools often write state to $HOME (locks, caches, logs). Let them, but throw those writes away.
+# Must come before the $dir overlay so that one wins when $dir is inside $HOME.
+sandbox+=(--overlay-src "$HOME" --tmp-overlay "$HOME")
+
+# No patch wanted: keep the throwaway copy in memory and discard it.
+if [[ -z $patch ]]; then
+  exec "${sandbox[@]}" --overlay-src "$dir" --tmp-overlay "$dir" --chdir "$dir" -- "$@"
+fi
+
+tmp=$(mktemp -d)
+trap 'chmod -R u+rwx "$tmp"; rm -rf "$tmp"' EXIT # overlayfs leaves work/work at mode 000
+mkdir "$tmp/upper" "$tmp/work"
+
+# A private git repo tracking the directory; never touches the user's own .git.
+git=(git --git-dir="$tmp/git" --work-tree="$dir" -c core.autocrlf=false)
+
+# 1. Snapshot the directory before the command runs.
+"${git[@]}" init -q
+"${git[@]}" add -A
+before=$("${git[@]}" write-tree)
+
+# 2. Run the command. Its writes land in $tmp/upper; the real directory is untouched.
+status=0
+"${sandbox[@]}" --overlay-src "$dir" --overlay "$tmp/upper" "$tmp/work" "$dir" --chdir "$dir" \
+  -- "$@" || status=$?
+
+# 3. Diff the snapshot against the directory as the command left it (original + upper, read-only).
+after=("${sandbox[@]}" --overlay-src "$dir" --overlay-src "$tmp/upper" --ro-overlay "$dir"
+       --bind "$tmp/git" "$tmp/git" --)
+"${after[@]}" "${git[@]}" add -A
+"${after[@]}" "${git[@]}" diff --cached --binary --no-color --no-ext-diff "$before" >"$tmp/patch"
+mv "$tmp/patch" "$patch"
+
+exit "$status"

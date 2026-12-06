@@ -5,6 +5,7 @@
     "target": "esnext", // Target environment. Most modern browsers support ES6, but you may want to set it to newer or older. (defaults to ES3)
     "module": "nodenext",
     "noEmit": true,
+    "skipLibCheck": true,
 
     "moduleResolution": "nodenext",
     "alwaysStrict": true,

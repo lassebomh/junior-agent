@@ -16,7 +16,7 @@ import { Type } from "typebox";
 
 type Outcome = { success: boolean; message: string };
 
-const SYSTEM_PROMPT = `You are junior, a fast coding agent. Working directory: ${process.cwd()}
+const SYSTEM_PROMPT = `You are an extremely fast coding agent. Working directory: ${process.cwd()}
 Do the task in as few turns as possible: batch independent tool calls in parallel, never read a file you already have.
 bash and python3 are available. For mechanical changes across many files, prefer a script.
 When done, or if the task is unclear or too hard, call exit.`;

@@ -1,7 +1,1 @@
 - optimize for roundtrips
-- low reasoning, openrouter/openai/gpt-oss-120b
-- in memory session
-- log intermediate steps to stdio/stderr
-- add a tool for exiting
-- add a auto check commands, that must pass before it may mark a finish.
-- add a extremely short system prompt that encourages parallel tool calls

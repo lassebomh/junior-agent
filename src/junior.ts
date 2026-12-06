@@ -18,10 +18,11 @@ import { Type } from "typebox";
 
 type Outcome = { success: boolean; message: string };
 
-const SYSTEM_PROMPT = `You are an extremely fast coding agent. Working directory: ${process.cwd()}
-Do the task in as few turns as possible: batch independent tool calls in parallel, never read a file you already have. bash and python3 are available.
+const SYSTEM_PROMPT = `You are a fast coding agent. Working directory: ${process.cwd()}
+Fast means few round trips: batch independent tool calls in parallel, and don't read files whose contents you already have.
+For targeted changes use the edit tool (many edits per call is fine), copying oldText exactly.
 A reply without tool calls means the task is fully done: make it a one-line summary.
-If you can't do the task (unclear, impossible, too hard), you must call give_up instead. Quickly check your results before submitting.`;
+If you can't do the task (unclear, impossible, too hard), call the give_up tool instead.`;
 
 async function main() {
   const { values, positionals } = parseArgs({
@@ -100,7 +101,7 @@ async function run(session: Session, prompt: string, checks: string[], stopped: 
   }
 }
 
-/** The first message: the task, the checks it must pass, and the contents of any files it mentions. */
+/** The first message: the task, the checks it must pass, and the contents of the files it mentions and other small files. */
 function buildPrompt(task: string, checks: string[]): string {
   const parts = [task];
 
@@ -115,9 +116,8 @@ function buildPrompt(task: string, checks: string[]): string {
     );
   }
 
-  // Inlining mentioned files saves the round trips the model would spend reading them.
-  for (const path of mentionedFiles(task)) {
-    const contents = fs.readFileSync(path, "utf8");
+  // Inlining files saves the round trips the model would spend reading them.
+  for (const [path, contents] of filesToInline(task)) {
     parts.push(`<file path="${path}">\n${contents}</file>`);
   }
 
@@ -126,15 +126,41 @@ function buildPrompt(task: string, checks: string[]): string {
 
 const MAX_LISTED_FILES = 300;
 
-/** The files git knows about (tracked, plus untracked but not ignored), or null outside a git repo. */
+/** The listing of files git knows about, or null if there are none. */
 function fileList(): string | null {
-  const result = spawnSync("git", ["ls-files", "--cached", "--others", "--exclude-standard"], { encoding: "utf8" });
-  if (result.status !== 0) return null;
-  const files = result.stdout.split("\n").filter((file) => file !== "");
+  const files = listFiles();
   if (files.length === 0) return null;
   const listed = files.slice(0, MAX_LISTED_FILES).join("\n");
   const omitted = files.length - MAX_LISTED_FILES;
   return omitted > 0 ? `${listed}\n... and ${omitted} more (use find)` : listed;
+}
+
+const MAX_INLINED_FILE_BYTES = 32_000;
+const MAX_INLINED_BYTES = 64_000;
+
+/** Text files to show the model up front: those the task mentions, then the rest, while they fit the budget. */
+function filesToInline(task: string): Map<string, string> {
+  const inlined = new Map<string, string>();
+  let total = 0;
+  for (const file of [...mentionedFiles(task), ...listFiles()]) {
+    if (inlined.has(file)) continue;
+    const size = fs.statSync(file, { throwIfNoEntry: false })?.size ?? Infinity;
+    if (size > MAX_INLINED_FILE_BYTES || total + size > MAX_INLINED_BYTES) continue;
+    const contents = fs.readFileSync(file, "utf8");
+    if (contents.includes("\0")) continue; // binary
+    inlined.set(file, contents);
+    total += size;
+  }
+  return inlined;
+}
+
+/** The regular files git knows about (tracked, plus untracked but not ignored); none outside a git repo. */
+function listFiles(): string[] {
+  const result = spawnSync("git", ["ls-files", "--cached", "--others", "--exclude-standard"], { encoding: "utf8" });
+  if (result.status !== 0) return [];
+  return result.stdout
+    .split("\n")
+    .filter((file) => file !== "" && fs.statSync(file, { throwIfNoEntry: false })?.isFile());
 }
 
 /** Words in the task that are paths to existing files. */
@@ -168,7 +194,8 @@ async function startSession(onGiveUp: (reason: string) => void) {
   const customTools = [giveUpTool(onGiveUp)];
   // Only when box keeps our writes (-p): otherwise there's no patch to show.
   const { BOX_GIT_DIR, BOX_BASE } = process.env;
-  if (BOX_GIT_DIR && BOX_BASE) customTools.push(showPatchTool(BOX_GIT_DIR, BOX_BASE));
+  if (BOX_GIT_DIR && BOX_BASE)
+    customTools.push(showPatchTool(BOX_GIT_DIR, BOX_BASE), revertTool(BOX_GIT_DIR, BOX_BASE));
 
   const { session } = await createAgentSession({
     cwd: process.cwd(),
@@ -189,7 +216,7 @@ async function startSession(onGiveUp: (reason: string) => void) {
   return session;
 }
 
-/** The tool the model calls to abandon the task. Finishing is a reply without tool calls. */
+/** The tool the model calls to abandon the task. */
 function giveUpTool(onGiveUp: (reason: string) => void): ToolDefinition {
   return {
     name: "give_up",
@@ -215,6 +242,50 @@ function showPatchTool(gitDir: string, base: string): ToolDefinition {
       return { content: [{ type: "text", text: currentPatch(gitDir, base) || "(no changes)" }], details: {} };
     },
   };
+}
+
+/** The tool that undoes the model's changes to some files: back to how they were before the task started. */
+function revertTool(gitDir: string, base: string): ToolDefinition {
+  return {
+    name: "revert",
+    label: "Revert",
+    description:
+      "Undo all your changes to the given files, restoring them to how they were before the task started " +
+      "(files you created are deleted). Returns the restored contents.",
+    parameters: Type.Object({ paths: Type.Array(Type.String(), { minItems: 1 }) }),
+    async execute(_toolCallId, params: { paths: string[] }) {
+      const results = params.paths.map((file) => revertFile(gitDir, base, file));
+      return { content: [{ type: "text", text: results.join("\n\n") }], details: {} };
+    },
+  };
+}
+
+/** Restores one file from box's snapshot (gitDir, tree base), or deletes it if it didn't exist there. Says what it did. */
+function revertFile(gitDir: string, base: string, file: string): string {
+  const relative = path.relative(process.cwd(), path.resolve(file));
+  if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new Error(`${file} is outside the working directory`);
+  }
+  const git = (...args: string[]) => spawnSync("git", ["--git-dir", gitDir, ...args], { maxBuffer: 256 * 1024 * 1024 });
+
+  // "<mode> <type> <object>\t<path>", or nothing if the file didn't exist before the task.
+  const entry = git("ls-tree", "-z", base, "--", relative).stdout.toString().split("\0")[0];
+  if (!entry) {
+    fs.rmSync(relative, { force: true });
+    return `${relative}: deleted (it didn't exist before the task)`;
+  }
+  const [mode = "", type = "", object = ""] = entry.split(/[ \t]/);
+  if (type !== "blob" || (mode !== "100644" && mode !== "100755")) {
+    throw new Error(`${relative} is not a regular file before the task, can't revert it`);
+  }
+
+  const contents = git("cat-file", "blob", object).stdout;
+  fs.mkdirSync(path.dirname(relative), { recursive: true });
+  fs.rmSync(relative, { force: true, recursive: true }); // in case the model replaced it with a directory or symlink
+  fs.writeFileSync(relative, contents, { mode: mode === "100755" ? 0o755 : 0o644 });
+
+  if (contents.includes(0)) return `${relative}: restored (binary)`;
+  return `${relative}: restored\n<file path="${relative}">\n${contents.toString("utf8")}</file>`;
 }
 
 // Scratch index and objects for currentPatch, since box's snapshot repo is read-only. Kept between calls.

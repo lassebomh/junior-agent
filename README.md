@@ -8,6 +8,6 @@ junior [-p PATCH] [-c "check command"]... [-r max-round-trips] [-v] "task"
 
 Finishes only once every `-c` check passes. Exits 0 on success, 1 on failure.
 
-Runs inside `box`; `-p` is passed through, saving its writes as a patch.
+Runs inside `box`; `-p` is passed through, saving its writes as a patch. With `-p`, the model also gets a `show_patch` tool to see its changes so far.
 
 `box [-p PATCH] -- COMMAND` runs a command in a read-only sandbox, optionally saving its writes as a patch.

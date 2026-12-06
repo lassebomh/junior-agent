@@ -4,7 +4,8 @@
 # Runs COMMAND in the current directory, with the whole system read-only
 # (except $HOME, where writes are allowed but discarded).
 # The command may write to the current directory, but its writes go to a throwaway copy.
-# With -p, those writes are saved as a patch (apply with `git apply PATCH`).
+# With -p, those writes are saved as a patch (apply with `git apply PATCH`),
+# and the command gets BOX_GIT_DIR and BOX_BASE to see its patch so far (see step 2).
 # For shell syntax (pipes, &&, redirects inside the sandbox), use: box -- sh -c '...'
 set -euo pipefail
 
@@ -44,8 +45,11 @@ git=(git --git-dir="$tmp/git" --work-tree="$dir" -c core.autocrlf=false)
 before=$("${git[@]}" write-tree)
 
 # 2. Run the command. Its writes land in $tmp/upper; the real directory is untouched.
+#    The snapshot is visible read-only, so the command can see its patch so far:
+#    BOX_GIT_DIR is the snapshot repo, BOX_BASE the tree to diff against.
 status=0
 "${sandbox[@]}" --overlay-src "$dir" --overlay "$tmp/upper" "$tmp/work" "$dir" --chdir "$dir" \
+  --ro-bind "$tmp/git" "$tmp/git" --setenv BOX_GIT_DIR "$tmp/git" --setenv BOX_BASE "$before" \
   -- "$@" || status=$?
 
 # 3. Diff the snapshot against the directory as the command left it (original + upper, read-only).

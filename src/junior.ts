@@ -11,6 +11,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { parseArgs } from "node:util";
 import { Type } from "typebox";
 
@@ -19,8 +21,7 @@ type Outcome = { success: boolean; message: string };
 const SYSTEM_PROMPT = `You are an extremely fast coding agent. Working directory: ${process.cwd()}
 Do the task in as few turns as possible: batch independent tool calls in parallel, never read a file you already have. bash and python3 are available.
 A reply without tool calls means the task is fully done: make it a one-line summary.
-If you can't do the task (unclear, impossible, too hard), you must call give_up instead.
-Make zero mistakes.`;
+If you can't do the task (unclear, impossible, too hard), you must call give_up instead. Quickly check your results before submitting.`;
 
 async function main() {
   const { values, positionals } = parseArgs({
@@ -164,14 +165,19 @@ async function startSession(onGiveUp: (reason: string) => void) {
     openRouterRouting: { order: ["cerebras", "groq", "crusoe", "baseten"], allow_fallbacks: false },
   };
 
+  const customTools = [giveUpTool(onGiveUp)];
+  // Only when box keeps our writes (-p): otherwise there's no patch to show.
+  const { BOX_GIT_DIR, BOX_BASE } = process.env;
+  if (BOX_GIT_DIR && BOX_BASE) customTools.push(showPatchTool(BOX_GIT_DIR, BOX_BASE));
+
   const { session } = await createAgentSession({
     cwd: process.cwd(),
     model,
     thinkingLevel: "low",
     modelRuntime,
     resourceLoader: emptyResourceLoader(),
-    tools: ["read", "edit", "write", "bash", "grep", "find", "give_up"],
-    customTools: [giveUpTool(onGiveUp)],
+    tools: ["read", "edit", "write", "bash", "grep", "find", "give_up", ...customTools.map((tool) => tool.name)],
+    customTools,
     sessionManager: SessionManager.inMemory(process.cwd()),
     settingsManager: SettingsManager.inMemory({
       compaction: { enabled: false },
@@ -195,6 +201,48 @@ function giveUpTool(onGiveUp: (reason: string) => void): ToolDefinition {
       return { content: [{ type: "text", text: "ok" }], details: {}, terminate: true };
     },
   };
+}
+
+/** The tool that shows the model its changes so far: the patch box will save, as of now. */
+function showPatchTool(gitDir: string, base: string): ToolDefinition {
+  return {
+    name: "show_patch",
+    label: "Show patch",
+    description:
+      "Show the patch of all your changes so far (a git diff against the directory before the task started).",
+    parameters: Type.Object({}),
+    async execute() {
+      return { content: [{ type: "text", text: currentPatch(gitDir, base) || "(no changes)" }], details: {} };
+    },
+  };
+}
+
+// Scratch index and objects for currentPatch, since box's snapshot repo is read-only. Kept between calls.
+let patchScratch: string | null = null;
+
+/** Diffs box's snapshot (gitDir, tree base) against the working directory, like box does at the end. */
+function currentPatch(gitDir: string, base: string): string {
+  if (patchScratch === null) {
+    patchScratch = fs.mkdtempSync(path.join(os.tmpdir(), "junior-patch-"));
+    fs.mkdirSync(path.join(patchScratch, "objects"));
+    // Starting from the snapshot's index saves rehashing files git can tell are unchanged.
+    fs.copyFileSync(path.join(gitDir, "index"), path.join(patchScratch, "index"));
+  }
+  const env = {
+    ...process.env,
+    GIT_DIR: gitDir,
+    GIT_WORK_TREE: process.cwd(),
+    GIT_INDEX_FILE: path.join(patchScratch, "index"),
+    GIT_OBJECT_DIRECTORY: path.join(patchScratch, "objects"),
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(gitDir, "objects"),
+  };
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", ["-c", "core.autocrlf=false", ...args], { encoding: "utf8", env });
+    if (result.status !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr}`);
+    return result.stdout;
+  };
+  git("add", "-A");
+  return git("diff", "--cached", "--no-color", "--no-ext-diff", base);
 }
 
 /** Runs each check in order. Returns the output of the first one that fails, or null if all pass. */
@@ -245,7 +293,7 @@ function emptyResourceLoader(): ResourceLoader {
   };
 }
 
-// Set from -v: stream the model's text and log round trips, tool calls and checks to stderr.
+// Set from -v: stream the model's reasoning and text, and log round trips, tool calls and checks to stderr.
 let verbose = false;
 // True while streamed model text hasn't ended with a newline yet.
 let midLine = false;
@@ -253,7 +301,7 @@ let midLine = false;
 let turn = 0;
 const startTime = performance.now();
 
-/** Streams the model's text and logs each round trip and tool call to stderr, when verbose. */
+/** Streams the model's reasoning and text, and logs each round trip and tool call to stderr, when verbose. */
 function printEvent(event: AgentSessionEvent) {
   if (!verbose) return;
   if (event.type === "turn_start") {
@@ -265,10 +313,18 @@ function printEvent(event: AgentSessionEvent) {
     return;
   }
 
-  if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-    const text = event.assistantMessageEvent.delta;
-    process.stderr.write(text);
-    midLine = !text.endsWith("\n");
+  if (event.type === "message_update") {
+    const update = event.assistantMessageEvent;
+    // Each text or reasoning block starts on its own line.
+    if ((update.type === "text_start" || update.type === "thinking_start") && midLine) {
+      process.stderr.write("\n");
+      midLine = false;
+    }
+    if (update.type === "text_delta" || update.type === "thinking_delta") {
+      // Reasoning is dim italic, to tell it apart from the reply and the log lines.
+      process.stderr.write(update.type === "thinking_delta" ? `\x1b[2;3m${update.delta}\x1b[0m` : update.delta);
+      midLine = !update.delta.endsWith("\n");
+    }
     return;
   }
 

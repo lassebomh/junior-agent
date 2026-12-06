@@ -180,9 +180,9 @@ type Session = Awaited<ReturnType<typeof startSession>>;
 
 async function startSession(onGiveUp: (reason: string) => void) {
   const modelRuntime = await ModelRuntime.create();
-  const model = modelRuntime.getModel("openrouter", "openai/gpt-oss-120b");
+  const model = modelRuntime.getModel("openrouter", "deepseek/deepseek-v4.1-flash");
   if (!model) {
-    throw new Error("junior: model openrouter/openai/gpt-oss-120b not found");
+    throw new Error("junior: model not found");
   }
   // Only providers verified to handle gpt-oss tool results correctly, fastest first.
   // Amazon Bedrock, for one, drops tool results, so the model edits files it never saw.
